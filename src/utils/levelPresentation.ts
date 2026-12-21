@@ -8,6 +8,13 @@ export interface PrimaryResourceInfo {
   label: string;
 }
 
+// Levels where inspecting an unavailable container image path is too advanced for raw CLI guessing
+export const MULTIPLE_CHOICE_SIM_IDS = new Set<number>([3]);
+
+export function isMultipleChoiceLevel(level: LevelScenario): boolean {
+  return MULTIPLE_CHOICE_SIM_IDS.has(level.simId ?? level.id);
+}
+
 // Simple, hint-free task titles for Build & Deploy levels (keyed by original simId 301–330)
 const SIMPLE_BUILD_TITLES: Record<number, string> = {
   301: 'Set Up Your First Node Pool',
