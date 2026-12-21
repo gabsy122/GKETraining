@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Circle, Search } from 'lucide-react';
 import { TIER_METADATA } from '../data/levelBuilder';
-import { getDisplayTitle } from '../utils/levelPresentation';
+import { getDisplayTitle, isMultipleChoiceLevel } from '../utils/levelPresentation';
 import type { LevelScenario, TierId } from '../types/gke';
 
 interface CurriculumBrowserProps {
@@ -209,7 +209,13 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
                 <div className="mt-3 flex items-center justify-between border-t border-[#EEF1EE] pt-2.5 text-[11px] text-[#52606D]">
                   <span>{lvl.labMode === 'build' ? 'Build & Deploy' : lvl.category}</span>
                   <span className="font-mono text-[#323F4B]">
-                    {lvl.labMode === 'build' ? 'Task' : solved ? lvl.kubectl.podStatus : 'Troubleshoot'}
+                    {lvl.labMode === 'build'
+                      ? 'Task'
+                      : solved
+                        ? lvl.kubectl.podStatus
+                        : isMultipleChoiceLevel(lvl)
+                          ? 'Multiple Choice'
+                          : 'Troubleshoot'}
                   </span>
                 </div>
               </button>
