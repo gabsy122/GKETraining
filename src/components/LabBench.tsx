@@ -17,7 +17,11 @@ import {
   runClusterCommand,
   type ClusterSessionState,
 } from '../utils/clusterSimulator';
-import { getDisplayTitle, getPrimaryResource } from '../utils/levelPresentation';
+import {
+  getDisplayTitle,
+  getPrimaryResource,
+  isMultipleChoiceLevel,
+} from '../utils/levelPresentation';
 import { ClusterTopology } from './ClusterTopology';
 import {
   KubectlTerminal,
@@ -83,6 +87,8 @@ export const LabBench: React.FC<LabBenchProps> = ({
   const [jumpInput, setJumpInput] = useState(String(level.id));
   const [editorMode, setEditorMode] = useState<InlineEditorMode | null>(null);
   const [editorTargetLabel, setEditorTargetLabel] = useState('');
+  const [selectedCauseId, setSelectedCauseId] = useState<string | null>(null);
+  const [selectedFixId, setSelectedFixId] = useState<string | null>(null);
   const solvedCardRef = useRef<HTMLDivElement | null>(null);
   const justSolvedRef = useRef(false);
 
@@ -104,6 +110,8 @@ export const LabBench: React.FC<LabBenchProps> = ({
     setShowRefInSolved(false);
     setEditorMode(null);
     setEditorTargetLabel('');
+    setSelectedCauseId(null);
+    setSelectedFixId(null);
     setJumpInput(String(level.id));
     justSolvedRef.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -253,8 +261,45 @@ export const LabBench: React.FC<LabBenchProps> = ({
   const handleResetCluster = () => {
     const fresh = createInitialClusterState(level, false);
     setEditorMode(null);
+    setSelectedCauseId(null);
+    setSelectedFixId(null);
     setClusterState(fresh);
     setTerminalEntries(buildTerminalBootEntries(level, fresh, true));
+  };
+
+  const handleChooseFix = (fixId: string) => {
+    const option = level.fixOptions.find((o) => o.id === fixId);
+    if (!option) return;
+    setSelectedFixId(fixId);
+    if (!option.isCorrect) {
+      setTerminalEntries((prev) => [
+        ...prev,
+        {
+          id: `${Date.now()}-${Math.random()}`,
+          command: option.commandOrYaml,
+          output: `[WARN] ${option.feedback}`,
+        },
+      ]);
+      return;
+    }
+    const result = runClusterCommand('kubectl apply -f manifest.yaml', {
+      ...clusterState,
+      yamlText: level.fixedYaml,
+      containerShell: null,
+    }, level);
+    setClusterState(result.nextState);
+    setTerminalEntries((prev) => [
+      ...prev,
+      {
+        id: `${Date.now()}-${Math.random()}`,
+        command: option.commandOrYaml,
+        output: `[OK] ${option.feedback}`,
+      },
+    ]);
+    if (result.justSolved || (result.nextState.isSolved && !isSolved)) {
+      justSolvedRef.current = true;
+      onMarkSolved(level.id);
+    }
   };
 
   const handleExitShell = () => {
@@ -294,6 +339,9 @@ export const LabBench: React.FC<LabBenchProps> = ({
 
   const liveSolved = clusterState.isSolved;
   const displayTitle = getDisplayTitle(level, liveSolved || isSolved);
+  const multipleChoice = isMultipleChoiceLevel(level);
+  const selectedCause = level.rootCauseOptions.find((o) => o.id === selectedCauseId);
+  const selectedFix = level.fixOptions.find((o) => o.id === selectedFixId);
 
   const activeTopology = useMemo<TopologyNode[]>(() => {
     const base = liveSolved ? level.topologyFixed : level.topologyBroken;
@@ -421,8 +469,12 @@ export const LabBench: React.FC<LabBenchProps> = ({
           <div className="flex flex-wrap items-center gap-2 text-xs text-[#52606D]">
             <span>Tier {level.tier}: {level.tierName}</span>
             <span aria-hidden="true">·</span>
-            <span className={level.labMode === 'build' ? 'font-semibold text-[#2F6B5D]' : ''}>
-              {level.labMode === 'build' ? 'Build & Deploy Task' : level.category}
+            <span className={level.labMode === 'build' || multipleChoice ? 'font-semibold text-[#2F6B5D]' : ''}>
+              {level.labMode === 'build'
+                ? 'Build & Deploy Task'
+                : multipleChoice
+                  ? 'Multiple Choice'
+                  : level.category}
             </span>
             <span aria-hidden="true">·</span>
             <span>Difficulty: {level.difficulty}</span>
@@ -506,6 +558,98 @@ export const LabBench: React.FC<LabBenchProps> = ({
           onSaveEditor={handleSaveEditor}
           onCloseEditor={handleCloseEditor}
         />
+
+        {/* Multiple-Choice Diagnosis & Fix (for labs where hidden image paths would be unfair to guess) */}
+        {multipleChoice && (
+          <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div className="rounded-xl border border-[#DCE2DC] bg-white p-5">
+              <div className="mb-3">
+                <h2 className="font-display text-sm font-semibold text-[#1F2933]">
+                  1. What is causing the issue?
+                </h2>
+                <p className="mt-0.5 text-xs text-[#52606D]">
+                  Inspect <code className="rounded bg-[#EFF3EF] px-1 py-0.5 font-mono text-[11px] text-[#1F2933]">kubectl logs</code> above, then choose the best answer.
+                </p>
+              </div>
+              <div className="space-y-2">
+                {level.rootCauseOptions.map((opt) => {
+                  const chosen = selectedCauseId === opt.id;
+                  const stateCls = chosen
+                    ? opt.isCorrect
+                      ? 'border-[#2F6B5D] bg-[#EEF6F2] text-[#184334]'
+                      : 'border-[#C57B7B] bg-[#FDF3F3] text-[#7D2424]'
+                    : 'border-[#DCE2DC] bg-[#FAFBF9] text-[#24323F] hover:border-[#A8B8AC] hover:bg-[#F3F6F3]';
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSelectedCauseId(opt.id)}
+                      className={`w-full rounded-lg border px-3.5 py-2.5 text-left text-xs leading-relaxed transition-colors cursor-pointer ${stateCls}`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {selectedCause && (
+                <p
+                  className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+                    selectedCause.isCorrect
+                      ? 'border-[#B8D8C2] bg-[#F2F8F4] text-[#1E5E3A]'
+                      : 'border-[#E6C2C2] bg-[#FDF4F4] text-[#8B2C2C]'
+                  }`}
+                >
+                  {selectedCause.feedback}
+                </p>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-[#DCE2DC] bg-white p-5">
+              <div className="mb-3">
+                <h2 className="font-display text-sm font-semibold text-[#1F2933]">
+                  2. Choose the fix to apply
+                </h2>
+                <p className="mt-0.5 text-xs text-[#52606D]">
+                  Picking the right option applies the fix and updates the cluster.
+                </p>
+              </div>
+              <div className="space-y-2">
+                {level.fixOptions.map((opt) => {
+                  const chosen = selectedFixId === opt.id;
+                  const stateCls = chosen
+                    ? opt.isCorrect
+                      ? 'border-[#2F6B5D] bg-[#EEF6F2] text-[#184334]'
+                      : 'border-[#C57B7B] bg-[#FDF3F3] text-[#7D2424]'
+                    : 'border-[#DCE2DC] bg-[#FAFBF9] text-[#24323F] hover:border-[#A8B8AC] hover:bg-[#F3F6F3]';
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => handleChooseFix(opt.id)}
+                      className={`w-full rounded-lg border px-3.5 py-2.5 text-left transition-colors cursor-pointer ${stateCls}`}
+                    >
+                      <div className="text-xs font-medium">{opt.title}</div>
+                      <code className="mt-1 block font-mono text-[11px] opacity-80">
+                        {opt.commandOrYaml}
+                      </code>
+                    </button>
+                  );
+                })}
+              </div>
+              {selectedFix && (
+                <p
+                  className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+                    selectedFix.isCorrect
+                      ? 'border-[#B8D8C2] bg-[#F2F8F4] text-[#1E5E3A]'
+                      : 'border-[#E6C2C2] bg-[#FDF4F4] text-[#8B2C2C]'
+                  }`}
+                >
+                  {selectedFix.feedback}
+                </p>
+              )}
+            </div>
+          </section>
+        )}
 
         {/* Compact Pod & Cluster Actions Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#DCE2DC] bg-white px-4 py-3">
