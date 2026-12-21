@@ -1,5 +1,11 @@
 import * as yaml from 'js-yaml';
 import type { LevelScenario } from '../types/gke';
+import {
+  createContainerShellSession,
+  extractPrimaryContainer,
+  runContainerCommand,
+  type ContainerShellSession,
+} from './containerShell';
 
 export interface SimulatedPod {
   name: string;
@@ -26,6 +32,7 @@ export interface ClusterSessionState {
     ok: boolean;
     message: string;
   };
+  containerShell?: ContainerShellSession | null;
   revision: number;
 }
 
@@ -41,6 +48,8 @@ export interface CommandExecutionResult {
   output: string;
   nextState: ClusterSessionState;
   focusEditor?: boolean;
+  openEditor?: 'kubectl-edit' | 'file-edit';
+  editorTarget?: string;
   clearTerminal?: boolean;
   justSolved?: boolean;
 }
@@ -763,6 +772,27 @@ export function runClusterCommand(
   const activePod = state.pods[0];
   const activePodName = activePod?.name ?? k.podName;
 
+  // If currently attached inside a container shell (kubectl exec / debug / run)
+  if (state.containerShell) {
+    if (normalized === 'clear') {
+      return { output: '', nextState: state, clearTerminal: true };
+    }
+    const shellRes = runContainerCommand(
+      trimmed,
+      state.containerShell,
+      level,
+      state.appliedYamlText,
+      state.isSolved
+    );
+    return {
+      output: shellRes.output,
+      nextState: {
+        ...state,
+        containerShell: shellRes.nextSession,
+      },
+    };
+  }
+
   if (normalized === 'clear') {
     return { output: '', nextState: state, clearTerminal: true };
   }
@@ -772,14 +802,19 @@ export function runClusterCommand(
       nextState: state,
       output: [
         `Interactive Cluster Shell (${k.gkeMode} · ns/${k.namespace}):`,
-        '  Inspect:',
+        '  Inspect & Debug:',
         `    kubectl get pods [-n ${k.namespace}] [-o wide|yaml]`,
         `    kubectl describe pod ${activePodName}`,
         `    kubectl logs ${activePodName}`,
+        `    kubectl exec -it ${activePodName} -- sh`,
+        `    kubectl debug -it ${activePodName} --image=busybox`,
+        `    kubectl run debug-tmp --image=<image> -- sh`,
         `    kubectl get events | nodes | pvc | pv | svc | endpoints | netpol | deploy`,
         `    cat manifest.yaml`,
         '  Edit & Remediate:',
-        `    kubectl edit ...               (focuses manifest.yaml editor)`,
+        `    kubectl edit deploy|pod|pvc|svc|... (opens inline editor in this terminal)`,
+        `    vi manifest.yaml | nano manifest.yaml (opens inline editor in this terminal)`,
+        `    kubectl get <kind> -o yaml     (prints live manifest YAML)`,
         `    kubectl apply -f manifest.yaml (validates & applies your YAML edits)`,
         `    kubectl delete pod ${activePodName} [--force --grace-period=0]`,
         `    kubectl patch <kind> <name> -p '<json>'`,
@@ -807,6 +842,142 @@ export function runClusterCommand(
     return { output: 'sre-operator@gke-cluster', nextState: state };
   }
 
+  if (normalized === 'ssh' || normalized.startsWith('ssh ')) {
+    const cInfo = extractPrimaryContainer(state.appliedYamlText, activePodName);
+    const podStatus = activePod?.status ?? 'NotFound';
+    if (!activePod) {
+      return {
+        nextState: state,
+        output: `ssh: Could not resolve hostname ${activePodName}: pod not found`,
+      };
+    }
+    if (podStatus === 'Pending' && !state.isSolved) {
+      return {
+        nextState: state,
+        output: `ssh: connect to pod ${activePodName} failed (status: Pending — not yet scheduled to a node).\nRun "kubectl describe pod ${activePodName}" to see why scheduling failed.`,
+      };
+    }
+    if (podStatus === 'ImagePullBackOff' || podStatus === 'ErrImagePull') {
+      return {
+        nextState: state,
+        output: `ssh: connect to pod ${activePodName} failed (status: ${podStatus} — image hasn't pulled yet).\nRun "kubectl describe pod ${activePodName}" to inspect the image pull error.`,
+      };
+    }
+    const mode = podStatus === 'Running' ? 'exec' : 'debug';
+    const session = createContainerShellSession(level, state.appliedYamlText, activePodName, mode);
+    return {
+      nextState: { ...state, containerShell: session },
+      output: [
+        `Connected to ${activePodName} (simulated container shell).`,
+        `[Real GKE tip: pods don't run sshd — normally use "${mode === 'debug' ? `kubectl debug -it ${activePodName} --image=busybox --target=${cInfo.name}` : `kubectl exec -it ${activePodName} -- sh`}".]`,
+        `Try: ls /app, find / -name "*...", which <bin>, cat /var/log/app.log, env, or exit.`,
+      ].join('\n'),
+    };
+  }
+
+  // kubectl exec
+  if (normalized.startsWith('kubectl exec')) {
+    const cInfo = extractPrimaryContainer(state.appliedYamlText, activePodName);
+    const podStatus = activePod?.status ?? 'NotFound';
+    if (!activePod) {
+      return {
+        nextState: state,
+        output: `Error from server (NotFound): pods "${activePodName}" not found`,
+      };
+    }
+    if (podStatus !== 'Running' && !state.isSolved) {
+      return {
+        nextState: state,
+        output: [
+          `error: unable to upgrade connection: container not found ("${cInfo.name}")`,
+          `Tip: You can't exec into a container in ${podStatus} because it isn't staying alive.`,
+          `To inspect the image filesystem and find binaries/configs, run:`,
+          `  kubectl debug -it ${activePodName} --image=busybox --target=${cInfo.name}`,
+          `or start a temporary pod with the same image:`,
+          `  kubectl run debug-tmp --image=${cInfo.image} -- sh`,
+        ].join('\n'),
+      };
+    }
+    const sepMatch = /\s--(?:\s+([\s\S]*))?$/.exec(trimmed);
+    const innerCmd = sepMatch?.[1]?.trim() ?? '';
+    const session = createContainerShellSession(level, state.appliedYamlText, activePodName, 'exec');
+    if (!innerCmd || /^(?:\/bin\/)?(?:sh|bash)$/i.test(innerCmd)) {
+      return {
+        nextState: { ...state, containerShell: session },
+        output: `Attached to container "${cInfo.name}" in pod/${activePodName}.\nType "ls", "find / -name ...", "which ...", "env", or "exit" to return.`,
+      };
+    }
+    const oneShot = runContainerCommand(innerCmd, session, level, state.appliedYamlText, state.isSolved);
+    return {
+      nextState: state,
+      output: oneShot.output,
+    };
+  }
+
+  // kubectl debug (ephemeral debug container — works even when CrashLoopBackOff!)
+  if (normalized.startsWith('kubectl debug')) {
+    const cInfo = extractPrimaryContainer(state.appliedYamlText, activePodName);
+    const podStatus = activePod?.status ?? 'NotFound';
+    if (!activePod) {
+      return {
+        nextState: state,
+        output: `Error from server (NotFound): pods "${activePodName}" not found`,
+      };
+    }
+    if (podStatus === 'Pending' && !state.isSolved) {
+      return {
+        nextState: state,
+        output: `error: cannot attach ephemeral container to pod/${activePodName} while status is Pending (not yet scheduled to a node).\nRun "kubectl describe pod ${activePodName}" to see why scheduling failed.`,
+      };
+    }
+    if (podStatus === 'ImagePullBackOff' || podStatus === 'ErrImagePull') {
+      return {
+        nextState: state,
+        output: `warning: main container image failed to pull (${podStatus}), so its rootfs isn't mounted locally.\nRun "kubectl describe pod ${activePodName}" to inspect the image pull error.`,
+      };
+    }
+    const sepMatch = /\s--(?:\s+([\s\S]*))?$/.exec(trimmed);
+    const innerCmd = sepMatch?.[1]?.trim() ?? '';
+    const session = createContainerShellSession(level, state.appliedYamlText, activePodName, 'debug');
+    if (!innerCmd || /^(?:\/bin\/)?(?:sh|bash)$/i.test(innerCmd)) {
+      return {
+        nextState: { ...state, containerShell: session },
+        output: [
+          `Targeting container "${cInfo.name}".`,
+          `Defaulting debug container name to debugger-x9k2p.`,
+          `If you don't see a command prompt, try pressing enter.`,
+          `[Simulated image filesystem mounted at /] Try: ls /app, find / -name "*...", which <bin>, env, or exit.`,
+        ].join('\n'),
+      };
+    }
+    const oneShot = runContainerCommand(innerCmd, session, level, state.appliedYamlText, state.isSolved);
+    return {
+      nextState: state,
+      output: oneShot.output,
+    };
+  }
+
+  // kubectl run (temporary debug pod shell)
+  if (normalized.startsWith('kubectl run ')) {
+    const sepMatch = /\s--(?:\s+([\s\S]*))?$/.exec(trimmed);
+    const innerCmd = sepMatch?.[1]?.trim() ?? '';
+    const session = createContainerShellSession(level, state.appliedYamlText, 'debug-tmp', 'run');
+    if (!innerCmd || /^(?:\/bin\/)?(?:sh|bash|sleep\s+\d+)$/i.test(innerCmd)) {
+      return {
+        nextState: { ...state, containerShell: session },
+        output: [
+          `pod/debug-tmp created (using image ${session.image}).`,
+          `[Simulated image filesystem mounted at /] Try: ls /app, find / -name "*...", which <bin>, env, or exit.`,
+        ].join('\n'),
+      };
+    }
+    const oneShot = runContainerCommand(innerCmd, session, level, state.appliedYamlText, state.isSolved);
+    return {
+      nextState: state,
+      output: oneShot.output,
+    };
+  }
+
   if (normalized === 'cat manifest.yaml' || normalized.startsWith('cat ')) {
     return { output: state.yamlText, nextState: state };
   }
@@ -815,13 +986,25 @@ export function runClusterCommand(
     normalized.startsWith('kubectl edit') ||
     normalized === 'edit' ||
     normalized.startsWith('vi ') ||
+    normalized === 'vi' ||
     normalized.startsWith('vim ') ||
-    normalized.startsWith('nano ')
+    normalized === 'vim' ||
+    normalized.startsWith('nano ') ||
+    normalized === 'nano'
   ) {
+    const isKubectlEdit = normalized.startsWith('kubectl edit');
+    const tokens = trimmed.split(/\s+/);
+    const target = isKubectlEdit
+      ? tokens.slice(2).filter((t) => !t.startsWith('-')).join(' ') || ''
+      : tokens[1] || 'manifest.yaml';
     return {
-      output: `[editor] Focused manifest.yaml in the YAML Editor panel.\nEdit the manifest there, then run "kubectl apply -f manifest.yaml" or click "Apply YAML".`,
+      output: isKubectlEdit
+        ? `Opening ${target || 'manifest.yaml'} in inline editor...`
+        : `Opening ${target} in inline editor...`,
       nextState: state,
       focusEditor: true,
+      openEditor: isKubectlEdit ? 'kubectl-edit' : 'file-edit',
+      editorTarget: target || undefined,
     };
   }
 
@@ -1211,6 +1394,10 @@ export function runClusterCommand(
   }
 
   // Read-only kubectl commands reflecting live cluster state
+  if (normalized.includes('kubectl get ') && normalized.includes('-o yaml')) {
+    return { output: state.appliedYamlText, nextState: state };
+  }
+
   if (normalized.includes('get pod') || normalized.includes('get po')) {
     if (normalized.includes('-o yaml')) {
       return { output: state.appliedYamlText, nextState: state };

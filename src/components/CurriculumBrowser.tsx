@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Circle, Search } from 'lucide-react';
 import { TIER_METADATA } from '../data/levelBuilder';
+import { getDisplayTitle } from '../utils/levelPresentation';
 import type { LevelScenario, TierId } from '../types/gke';
 
 interface CurriculumBrowserProps {
@@ -30,7 +31,8 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
       if (statusFilter === 'solved' && !isSolved) return false;
       if (statusFilter === 'unsolved' && isSolved) return false;
       if (q) {
-        const haystack = `${lvl.id} ${lvl.title} ${lvl.category} ${lvl.labMode} ${lvl.symptom} ${lvl.kubectl.podStatus} ${lvl.kubectl.gkeMode}`.toLowerCase();
+        const visibleTitle = getDisplayTitle(lvl, isSolved);
+        const haystack = `${lvl.id} ${visibleTitle} ${lvl.category} ${lvl.labMode} ${lvl.symptom} ${lvl.kubectl.podStatus} ${lvl.kubectl.gkeMode}`.toLowerCase();
         if (!haystack.includes(q)) return false;
       }
       return true;
@@ -196,7 +198,7 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
                   </div>
 
                   <h2 className="mt-1.5 font-display text-sm font-semibold text-[#1F2933]">
-                    {lvl.title}
+                    {getDisplayTitle(lvl, solved)}
                   </h2>
 
                   <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#52606D]">
@@ -206,7 +208,9 @@ export const CurriculumBrowser: React.FC<CurriculumBrowserProps> = ({
 
                 <div className="mt-3 flex items-center justify-between border-t border-[#EEF1EE] pt-2.5 text-[11px] text-[#52606D]">
                   <span>{lvl.labMode === 'build' ? 'Build & Deploy' : lvl.category}</span>
-                  <span className="font-mono text-[#323F4B]">{lvl.labMode === 'build' ? 'Situational' : lvl.kubectl.podStatus}</span>
+                  <span className="font-mono text-[#323F4B]">
+                    {lvl.labMode === 'build' ? 'Task' : solved ? lvl.kubectl.podStatus : 'Troubleshoot'}
+                  </span>
                 </div>
               </button>
             );
