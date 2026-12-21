@@ -1,0 +1,6 @@
+{
+  "name": "KubeQuest GKE",
+  "description": "Progressive 300-level interactive GKE and Kubernetes troubleshooting lab covering pods, storage PVCs, networking, scheduling, security, and cluster operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
